@@ -1,4 +1,4 @@
-#!/usr/bin/env python3 -I
+#!/usr/bin/env -S python3 -I
 """Lint the plugin: skill frontmatter, portability, shared term definitions, manifest consistency, generated files.
 Exit 1 on errors; warnings do not fail. Runs `claude plugin validate .` when available."""
 import json
@@ -57,19 +57,23 @@ def check_manifests():
 
 
 def check_tree():
-    for p in REPO.rglob("*"):
-        if ".git" in p.parts:
-            continue
-        if p.is_symlink():
-            err(f"symlink not allowed (Codex drops them): {p.relative_to(REPO)}")
-        if p.name == "SKILL.md":
-            rel = p.relative_to(REPO)
-            if not (len(rel.parts) == 3 and rel.parts[0] == "skills"):
-                err(f"SKILL.md outside skills/<name>/: {rel} (Codex would register it as a skill)")
+    for root, dirs, files in os.walk(REPO):
+        # Prune Git internals before descending into the object database.
+        if ".git" in dirs:
+            dirs.remove(".git")
+        for name in dirs + files:
+            p = Path(root) / name
+            if p.is_symlink():
+                err(f"symlink not allowed (Codex drops them): {p.relative_to(REPO)}")
+            if p.name == "SKILL.md":
+                rel = p.relative_to(REPO)
+                if not (len(rel.parts) == 3 and rel.parts[0] == "skills"):
+                    err(f"SKILL.md outside skills/<name>/: {rel} (Codex would register it as a skill)")
 
 
 def check_skills():
     seen = set()
+    variants = {}
     for d in skill_dirs():
         rel = d.relative_to(REPO)
         sk = d / "SKILL.md"
@@ -77,6 +81,9 @@ def check_skills():
             err(f"{rel}: no SKILL.md")
             continue
         text = sk.read_text()
+        for m in TERM_DEF.finditer(text):
+            opening = re.split(r"(?<=\.)\s", m.group(2), maxsplit=1)[0]
+            variants.setdefault(m.group(1), {}).setdefault(opening, []).append(d.name)
         fm, perr = parse_frontmatter(text)
         if perr:
             err(f"{rel}: {perr}")
@@ -102,24 +109,18 @@ def check_skills():
             if not (REPO / "shared" / m.group(1)).exists():
                 err(f"{rel}: references missing shared file shared/{m.group(1)}")
         gen = d / "agents" / "openai.yaml"
-        if not gen.exists():
+        current = gen.read_text() if gen.exists() else None
+        if current is None:
             err(f"{rel}: missing agents/openai.yaml - run bin/build")
-        elif GENERATED_MARK in gen.read_text() and gen.read_text() != render_openai_yaml(fm):
+        elif GENERATED_MARK in current and current != render_openai_yaml(fm):
             err(f"{rel}: agents/openai.yaml out of date - run bin/build")
     print(f"skills: {len(seen)} checked")
+    check_term_definitions(variants)
 
 
-def check_term_definitions():
+def check_term_definitions(variants):
     """A term defined at paragraph start (`**Term** — ...`) in several skills must open
     with the same sentence in each, so the meaning has one wording to change."""
-    variants = {}
-    for d in skill_dirs():
-        sk = d / "SKILL.md"
-        if not sk.exists():
-            continue
-        for m in TERM_DEF.finditer(sk.read_text()):
-            opening = re.split(r"(?<=\.)\s", m.group(2), maxsplit=1)[0]
-            variants.setdefault(m.group(1), {}).setdefault(opening, []).append(d.name)
     for term, by_opening in sorted(variants.items()):
         if len(by_opening) > 1:
             err(f"term {term!r} opens differently across skills:\n" +
@@ -145,7 +146,6 @@ def main():
     check_manifests()
     check_tree()
     check_skills()
-    check_term_definitions()
     check_claude_validate()
     for w in warnings:
         print("WARN", w)
